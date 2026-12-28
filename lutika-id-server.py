@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Lutika ID server - email + password accounts, live username checks, email verification, AES-256-GCM encrypted sync."""
+"""Lutika ID server - Lutika username + real contact email OTP verification + AES-256-GCM encrypted sync."""
 import os, re, json, time, hmac, uuid, sqlite3, hashlib, secrets, smtplib, subprocess, threading
 import base64, urllib.request, urllib.error
 from urllib.parse import urlparse, parse_qs, urlencode
@@ -31,7 +31,10 @@ DBP = db_path()
 db = sqlite3.connect(DBP, check_same_thread=False)
 db.row_factory = sqlite3.Row
 db.executescript("""
-CREATE TABLE IF NOT EXISTS users(id TEXT PRIMARY KEY, email TEXT UNIQUE, name TEXT, salt BLOB, pw BLOB, verified INTEGER DEFAULT 0, avatar BLOB, created REAL, phone TEXT);
+CREATE TABLE IF NOT EXISTS users(
+    id TEXT PRIMARY KEY, email TEXT UNIQUE, name TEXT, salt BLOB, pw BLOB,
+    verified INTEGER DEFAULT 0, avatar BLOB, created REAL, phone TEXT, contact_email TEXT
+);
 CREATE TABLE IF NOT EXISTS tokens(h TEXT PRIMARY KEY, uid TEXT, exp REAL);
 CREATE TABLE IF NOT EXISTS codes(email TEXT, kind TEXT, code TEXT, exp REAL, tries INTEGER DEFAULT 0, PRIMARY KEY(email, kind));
 CREATE TABLE IF NOT EXISTS attempts(email TEXT, t REAL);
@@ -42,13 +45,14 @@ CREATE TABLE IF NOT EXISTS sms_log(day TEXT PRIMARY KEY, n INTEGER);
 CREATE TABLE IF NOT EXISTS sync(uid TEXT, ns TEXT, data TEXT, ver INTEGER, t REAL, PRIMARY KEY(uid, ns));
 """)
 lock = threading.Lock()
-try:
-    db.execute("ALTER TABLE users ADD COLUMN phone TEXT")
-    db.commit()
-except sqlite3.OperationalError:
-    pass
+for col_sql in ("ALTER TABLE users ADD COLUMN phone TEXT",
+                "ALTER TABLE users ADD COLUMN contact_email TEXT"):
+    try:
+        db.execute(col_sql); db.commit()
+    except sqlite3.OperationalError:
+        pass
 
-# ---------------- AES-256-GCM Sync Encryption ----------------
+# ---------------- AES-256-GCM Encryption ----------------
 def load_sync_key():
     env = os.environ.get("LUTIKA_SYNC_KEY", "").strip()
     if env:
@@ -140,7 +144,7 @@ def need_phone(b, required):
     if not re.fullmatch(r"\+[1-9]\d{7,14}", p):
         raise Err(400, "Enter your mobile number with country code, e.g. +91 98765 43210.")
     if sms_provider() and not any(p.startswith(c) for c in sms_countries()):
-        raise Err(400, "SMS is only available for " + ", ".join(sms_countries()))
+        raise Err(400, "Text messages are only available for " + ", ".join(sms_countries()) + ".")
     return p
 
 def _post(url, data, headers):
@@ -154,7 +158,7 @@ def send_sms(to, text, code, kind):
     throttle("sms:" + to, 3)
     row = q("SELECT n FROM sms_log WHERE day=?", day).fetchone()
     if (row["n"] if row else 0) >= int(os.environ.get("LUTIKA_SMS_DAILY_CAP", "300")):
-        raise Err(503, "SMS daily cap reached.")
+        raise Err(503, "Text messages are paused for today.")
     try:
         if prov == "console":
             print(f"[dev-sms] to {to}: {text}", flush=True)
@@ -174,16 +178,19 @@ def send_sms(to, text, code, kind):
             _post(os.environ["LUTIKA_SMS_WEBHOOK_URL"],
                   json.dumps({"to": to, "text": text, "code": code, "kind": kind}).encode(), h)
     except Exception:
-        raise Err(502, "Could not send SMS.")
+        raise Err(502, "I couldn't send the text message.")
     q("INSERT INTO sms_log VALUES(?,1) ON CONFLICT(day) DO UPDATE SET n=n+1", day)
 
 def send_code(email, kind, info=""):
+    """Sends OTP to user's real contact_email (Gmail/Outlook) or phone via SMS."""
     code = f"{secrets.randbelow(10 ** 6):06d}"
     q("REPLACE INTO codes VALUES(?,?,?,?,0)", email, kind, code, time.time() + 900)
-    text = {"verify": "Your Lutika ID verification code is {c}.",
-            "reset": "Your Lutika ID password reset code is {c}.",
-            "login": "Code {c} to approve a Lutika ID sign-in on {i}."}[kind].format(c=code, i=info or "a new device") + " It expires in 15 minutes."
-    u = q("SELECT id, phone FROM users WHERE email=?", email).fetchone()
+    text = {
+        "verify": "Your Lutika ID verification code is {c}.",
+        "reset": "Your Lutika ID password reset code is {c}.",
+        "login": "Code {c} to approve a Lutika ID sign-in on {i}. If this wasn't you, change your password."
+    }[kind].format(c=code, i=info or "a new device") + " It expires in 15 minutes."
+    u = q("SELECT id, phone, contact_email FROM users WHERE email=?", email).fetchone()
     if u and kind != "verify" and q("SELECT 1 FROM devices WHERE uid=?", u["id"]).fetchone():
         q("INSERT INTO notes(uid,title,body,t) VALUES(?,?,?,?)", u["id"], "Lutika ID", text, time.time())
         q("DELETE FROM notes WHERE t<?", time.time() - 86400)
@@ -196,14 +203,15 @@ def send_code(email, kind, info=""):
         send_sms(u["phone"], text + " Don't share it with anyone.", code, kind)
         sent, hint = "sms", mask(u["phone"])
     if chan in ("email", "both") or not sent:
+        target_email = (u["contact_email"] if u and u["contact_email"] else email)
         host = os.environ.get("LUTIKA_SMTP_HOST")
         if not host:
-            print(f"[dev] {kind} code for {email}: {code}", flush=True)
+            print(f"[dev] {kind} code for {target_email}: {code}", flush=True)
         else:
             m = EmailMessage()
             m["Subject"] = "Your Lutika ID code"
             m["From"] = os.environ.get("LUTIKA_SMTP_FROM", "Lutika ID <no-reply@localhost>")
-            m["To"] = email
+            m["To"] = target_email
             m.set_content(text)
             with smtplib.SMTP(host, int(os.environ.get("LUTIKA_SMTP_PORT", "587"))) as sm:
                 sm.starttls()
@@ -211,6 +219,7 @@ def send_code(email, kind, info=""):
                     sm.login(os.environ["LUTIKA_SMTP_USER"], os.environ.get("LUTIKA_SMTP_PASS", ""))
                 sm.send_message(m)
         sent = sent or "email"
+        hint = target_email if sent == "email" else hint
     return {"sent": sent, "hint": hint}
 
 def check_code(email, kind, code):
@@ -362,7 +371,7 @@ class H(BaseHTTPRequestHandler):
                 if name.startswith("@"):
                     name = name[1:]
                 if not USERNAME_RE.match(name) or name in RESERVED:
-                    return {"status": "invalid", "message": "3-32 chars: a-z, 0-9, dot, underscore (reserved names blocked)"}
+                    return {"status": "invalid", "message": "3-32 chars: a-z, 0-9, dot, underscore"}
                 full = f"{name}@{DOMAIN}"
                 exists = q("SELECT 1 FROM users WHERE email=?", full).fetchone()
                 if exists:
@@ -433,6 +442,9 @@ class H(BaseHTTPRequestHandler):
                     raise Err(400, "Username must be 3-32 chars, lowercase letters, digits, dot, underscore.")
                 throttle("reg:" + e, 5)
                 phone = need_phone(b, require_phone())
+                contact = str(b.get("contact_email", "")).strip().lower()
+                if contact and (not re.match(r"^[^@\s]+@[^@\s]+\.[^@\s]+$", contact) or len(contact) > 120):
+                    raise Err(400, "Enter a valid Gmail or Outlook email to receive your code.")
                 name = re.sub(r"[\x00-\x1f\x7f:]", "", str(b.get("name", ""))).strip()[:60]
                 if not name: raise Err(400, "Enter your name.")
                 r = q("SELECT * FROM users WHERE email=?", e).fetchone()
@@ -442,10 +454,11 @@ class H(BaseHTTPRequestHandler):
                     raise Err(409, "That mobile number is already used by another account.")
                 salt = os.urandom(16)
                 if r:
-                    q("UPDATE users SET name=?, salt=?, pw=?, phone=? WHERE email=?", name, salt, hashpw(pw, salt), phone, e)
+                    q("UPDATE users SET name=?, salt=?, pw=?, phone=?, contact_email=? WHERE email=?",
+                      name, salt, hashpw(pw, salt), phone, contact or None, e)
                 else:
-                    q("INSERT INTO users(id,email,name,salt,pw,phone,created) VALUES(?,?,?,?,?,?,?)",
-                      str(uuid.uuid4()), e, name, salt, hashpw(pw, salt), phone, time.time())
+                    q("INSERT INTO users(id,email,name,salt,pw,phone,contact_email,created) VALUES(?,?,?,?,?,?,?,?)",
+                      str(uuid.uuid4()), e, name, salt, hashpw(pw, salt), phone, contact or None, time.time())
                 return {"ok": True, **send_code(e, "verify")}
             if p == "/verify":
                 e = need_email(b); throttle("ver:" + e, 10)
