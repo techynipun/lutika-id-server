@@ -25,7 +25,7 @@ from urllib.parse import urlparse, parse_qs, urlencode
 from email.message import EmailMessage
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 
-HOST = os.environ.get("LUTIKA_ID_HOST", "0.0.0.0"); PORT = int(os.environ.get("LUTIKA_ID_PORT", "8787"))
+HOST = os.environ.get("LUTIKA_ID_HOST", "0.0.0.0"); PORT = int(os.environ.get("LUTIKA_ID_PORT") or os.environ.get("PORT") or "8787")
 def db_path():
     if os.environ.get("LUTIKA_ID_DB"): return os.path.abspath(os.environ["LUTIKA_ID_DB"])
     d = "/var/lib/lutika-id" if os.access("/var/lib/lutika-id", os.W_OK) else os.path.expanduser("~/.local/share/lutika-id")
@@ -207,7 +207,7 @@ class H(BaseHTTPRequestHandler):
     def do_GET(s):
         pu = urlparse(s.path); P = pu.path; qs = parse_qs(pu.query)
         def go():
-             if P == "/health": return {"ok": True, "service": "lutika-id", "time": int(time.time())}
+            if P == "/health": return {"ok": True, "service": "lutika-id", "time": int(time.time())}
             if P == "/info": return {"phone": "required" if require_phone() else ("optional" if sms_provider() else "off"), "countries": sms_countries()}
             if P == "/me": return profile(s.user())
             if P == "/avatar":
