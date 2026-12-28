@@ -182,7 +182,7 @@ def send_sms(to, text, code, kind):
     q("INSERT INTO sms_log VALUES(?,1) ON CONFLICT(day) DO UPDATE SET n=n+1", day)
 
 def send_code(email, kind, info=""):
-    """Sends OTP to user's real contact_email (Gmail/Outlook) or phone via SMS."""
+    """Sends OTP via Brevo HTTPS API (or SMS if configured)."""
     code = f"{secrets.randbelow(10 ** 6):06d}"
     q("REPLACE INTO codes VALUES(?,?,?,?,0)", email, kind, code, time.time() + 900)
     text = {
@@ -204,24 +204,49 @@ def send_code(email, kind, info=""):
         sent, hint = "sms", mask(u["phone"])
     if chan in ("email", "both") or not sent:
         target_email = (u["contact_email"] if u and u["contact_email"] else email)
-        host = os.environ.get("LUTIKA_SMTP_HOST")
-        if not host:
-            print(f"[dev] {kind} code for {target_email}: {code}", flush=True)
+        api_key = os.environ.get("BREVO_API_KEY", "").strip()
+        if api_key:
+            sender = os.environ.get("LUTIKA_SMTP_FROM", "Lutika ID <no-reply@lutika-id.duckdns.org>")
+            # Parse "Name <email>" format if present
+            m = re.match(r"^(.*)<([^>]+)>$", sender)
+            sender_name = m.group(1).strip() if m else "Lutika ID"
+            sender_email = m.group(2).strip() if m else sender.strip()
+            payload = {
+                "sender": {"name": sender_name or "Lutika ID", "email": sender_email},
+                "to": [{"email": target_email}],
+                "subject": "Your Lutika ID code",
+                "textContent": text
+            }
+            req = urllib.request.Request(
+                "https://api.brevo.com/v3/smtp/email",
+                data=json.dumps(payload).encode(),
+                method="POST",
+                headers={"Content-Type": "application/json", "api-key": api_key, "Accept": "application/json"}
+            )
+            try:
+                urllib.request.urlopen(req, timeout=15).read()
+            except Exception as e:
+                print(f"[brevo-api] error sending to {target_email}: {e}", flush=True)
+                raise Err(502, "Could not send verification email.")
         else:
-            m = EmailMessage()
-            m["Subject"] = "Your Lutika ID code"
-            m["From"] = os.environ.get("LUTIKA_SMTP_FROM", "Lutika ID <no-reply@localhost>")
-            m["To"] = target_email
-            m.set_content(text)
-            with smtplib.SMTP(host, int(os.environ.get("LUTIKA_SMTP_PORT", "587"))) as sm:
-                sm.starttls()
-                if os.environ.get("LUTIKA_SMTP_USER"):
-                    sm.login(os.environ["LUTIKA_SMTP_USER"], os.environ.get("LUTIKA_SMTP_PASS", ""))
-                sm.send_message(m)
+            host = os.environ.get("LUTIKA_SMTP_HOST")
+            if not host:
+                print(f"[dev] {kind} code for {target_email}: {code}", flush=True)
+            else:
+                m = EmailMessage()
+                m["Subject"] = "Your Lutika ID code"
+                m["From"] = os.environ.get("LUTIKA_SMTP_FROM", "Lutika ID <no-reply@localhost>")
+                m["To"] = target_email
+                m.set_content(text)
+                with smtplib.SMTP(host, int(os.environ.get("LUTIKA_SMTP_PORT", "587"))) as sm:
+                    sm.starttls()
+                    if os.environ.get("LUTIKA_SMTP_USER"):
+                        sm.login(os.environ["LUTIKA_SMTP_USER"], os.environ.get("LUTIKA_SMTP_PASS", ""))
+                    sm.send_message(m)
         sent = sent or "email"
         hint = target_email if sent == "email" else hint
     return {"sent": sent, "hint": hint}
-
+    
 def check_code(email, kind, code):
     r = q("SELECT * FROM codes WHERE email=? AND kind=?", email, kind).fetchone()
     if not r or r["exp"] < time.time() or r["tries"] >= 5:
