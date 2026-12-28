@@ -1,14 +1,5 @@
 #!/usr/bin/env python3
-"""Lutika ID server - email + password accounts with email verification. Python standard library + cryptography.
-
-  python3 lutika-id-server.py
-
-Dev mode: verification codes are printed in this console.
-Real email: set LUTIKA_SMTP_HOST, LUTIKA_SMTP_PORT (587), LUTIKA_SMTP_USER, LUTIKA_SMTP_PASS, LUTIKA_SMTP_FROM.
-Sync encryption at rest: set LUTIKA_SYNC_KEY to a base64-encoded 32-byte key (generate once with:
-  python3 -c "import os,base64; print(base64.b64encode(os.urandom(32)).decode())"
-).
-Other settings: LUTIKA_TRUST_PROXY=1, LUTIKA_ID_HOST (0.0.0.0), LUTIKA_ID_PORT (PORT or 8787), LUTIKA_ID_DB."""
+"""Lutika ID server - email + password accounts, live username checks, email verification, AES-256-GCM encrypted sync."""
 import os, re, json, time, hmac, uuid, sqlite3, hashlib, secrets, smtplib, subprocess, threading
 import base64, urllib.request, urllib.error
 from urllib.parse import urlparse, parse_qs, urlencode
@@ -22,6 +13,8 @@ except ImportError:
 
 HOST = os.environ.get("LUTIKA_ID_HOST", "0.0.0.0")
 PORT = int(os.environ.get("LUTIKA_ID_PORT", os.environ.get("PORT", "8787")))
+DOMAIN = os.environ.get("LUTIKA_DOMAIN", "lutika-id.duckdns.org").strip().lower()
+RESERVED = {"admin", "root", "support", "system", "lutika", "aurora", "api", "mail", "www", "store"}
 
 def db_path():
     if os.environ.get("LUTIKA_ID_DB"):
@@ -55,7 +48,7 @@ try:
 except sqlite3.OperationalError:
     pass
 
-# ---------------- Sync encryption (AES-256-GCM) ----------------
+# ---------------- AES-256-GCM Sync Encryption ----------------
 def load_sync_key():
     env = os.environ.get("LUTIKA_SYNC_KEY", "").strip()
     if env:
@@ -63,9 +56,8 @@ def load_sync_key():
             raw = base64.b64decode(env)
             if len(raw) == 32:
                 return raw
-            print("[sync] LUTIKA_SYNC_KEY must be 32 bytes base64-encoded", flush=True)
         except Exception:
-            print("[sync] LUTIKA_SYNC_KEY is not valid base64", flush=True)
+            pass
     key_file = os.path.join(os.path.dirname(DBP), "sync.key")
     if os.path.exists(key_file):
         try:
@@ -76,9 +68,8 @@ def load_sync_key():
     try:
         with open(key_file, "w") as f:
             f.write(base64.b64encode(raw).decode())
-        print(f"[sync] generated new key at {key_file} — copy it to LUTIKA_SYNC_KEY on Railway!", flush=True)
     except OSError:
-        print("[sync] could not persist key; using ephemeral key for this run", flush=True)
+        pass
     return raw
 
 SYNC_KEY = load_sync_key()
@@ -86,9 +77,8 @@ SYNC_KEY = load_sync_key()
 def encrypt_sync(plaintext: str) -> str:
     if AESGCM is None:
         return plaintext
-    aes = AESGCM(SYNC_KEY)
     nonce = os.urandom(12)
-    ct = aes.encrypt(nonce, plaintext.encode("utf-8"), None)
+    ct = AESGCM(SYNC_KEY).encrypt(nonce, plaintext.encode("utf-8"), None)
     return "enc:v1:" + base64.b64encode(nonce + ct).decode()
 
 def decrypt_sync(stored: str) -> str:
@@ -98,8 +88,7 @@ def decrypt_sync(stored: str) -> str:
         return stored
     try:
         raw = base64.b64decode(stored[7:])
-        nonce, ct = raw[:12], raw[12:]
-        return AESGCM(SYNC_KEY).decrypt(nonce, ct, None).decode("utf-8")
+        return AESGCM(SYNC_KEY).decrypt(raw[:12], raw[12:], None).decode("utf-8")
     except Exception:
         return ""
 
@@ -146,12 +135,12 @@ def mask(p):
 def need_phone(b, required):
     p = re.sub(r"[ \-().]", "", str(b.get("phone", "") or ""))
     if not p:
-        if required: raise Err(400, "Enter your mobile number with the country code, for example +91 98765 43210.")
+        if required: raise Err(400, "Enter your mobile number with country code, e.g. +91 98765 43210.")
         return None
     if not re.fullmatch(r"\+[1-9]\d{7,14}", p):
-        raise Err(400, "Enter your mobile number with the country code, for example +91 98765 43210.")
+        raise Err(400, "Enter your mobile number with country code, e.g. +91 98765 43210.")
     if sms_provider() and not any(p.startswith(c) for c in sms_countries()):
-        raise Err(400, "Text messages are only available for numbers starting with " + ", ".join(sms_countries()) + ".")
+        raise Err(400, "SMS is only available for " + ", ".join(sms_countries()))
     return p
 
 def _post(url, data, headers):
@@ -161,12 +150,11 @@ def _post(url, data, headers):
         r.read()
 
 def send_sms(to, text, code, kind):
-    prov = sms_provider()
-    day = time.strftime("%Y-%m-%d", time.gmtime())
+    prov = sms_provider(); day = time.strftime("%Y-%m-%d", time.gmtime())
     throttle("sms:" + to, 3)
     row = q("SELECT n FROM sms_log WHERE day=?", day).fetchone()
     if (row["n"] if row else 0) >= int(os.environ.get("LUTIKA_SMS_DAILY_CAP", "300")):
-        raise Err(503, "Text messages are paused for today. Please try again tomorrow.")
+        raise Err(503, "SMS daily cap reached.")
     try:
         if prov == "console":
             print(f"[dev-sms] to {to}: {text}", flush=True)
@@ -185,9 +173,8 @@ def send_sms(to, text, code, kind):
                 h["Authorization"] = "Bearer " + os.environ["LUTIKA_SMS_WEBHOOK_KEY"]
             _post(os.environ["LUTIKA_SMS_WEBHOOK_URL"],
                   json.dumps({"to": to, "text": text, "code": code, "kind": kind}).encode(), h)
-    except Exception as e:
-        print(f"[sms] {prov} failed for {mask(to)}: {type(e).__name__}", flush=True)
-        raise Err(502, "I couldn't send the text message. Check the number and try again in a minute.")
+    except Exception:
+        raise Err(502, "Could not send SMS.")
     q("INSERT INTO sms_log VALUES(?,1) ON CONFLICT(day) DO UPDATE SET n=n+1", day)
 
 def send_code(email, kind, info=""):
@@ -195,7 +182,7 @@ def send_code(email, kind, info=""):
     q("REPLACE INTO codes VALUES(?,?,?,?,0)", email, kind, code, time.time() + 900)
     text = {"verify": "Your Lutika ID verification code is {c}.",
             "reset": "Your Lutika ID password reset code is {c}.",
-            "login": "Code {c} to approve a Lutika ID sign-in on {i}. If this wasn't you, change your password."}[kind].format(c=code, i=info or "a new device") + " It expires in 15 minutes."
+            "login": "Code {c} to approve a Lutika ID sign-in on {i}."}[kind].format(c=code, i=info or "a new device") + " It expires in 15 minutes."
     u = q("SELECT id, phone FROM users WHERE email=?", email).fetchone()
     if u and kind != "verify" and q("SELECT 1 FROM devices WHERE uid=?", u["id"]).fetchone():
         q("INSERT INTO notes(uid,title,body,t) VALUES(?,?,?,?)", u["id"], "Lutika ID", text, time.time())
@@ -242,12 +229,18 @@ def throttle(key, limit=8):
     q("INSERT INTO attempts VALUES(?,?)", key, time.time())
 
 DUMMY = os.urandom(16)
+USERNAME_RE = re.compile(r"^[a-z0-9][a-z0-9._]{2,31}$")
+
+def normalize_email(val):
+    s = str(val or "").strip().lower()
+    if "@" not in s:
+        s = f"{s}@{DOMAIN}"
+    if not re.match(r"^[^@\s]+@[^@\s]+\.[^@\s]+$", s) or len(s) > 120:
+        raise Err(400, "Enter a valid email address.")
+    return s
 
 def need_email(b):
-    e = str(b.get("email", "")).strip().lower()
-    if not re.match(r"^[^@\s]+@[^@\s]+\.[^@\s]+$", e) or len(e) > 120:
-        raise Err(400, "Enter a valid email address.")
-    return e
+    return normalize_email(b.get("email", ""))
 
 def need_pw(b):
     p = str(b.get("password", ""))
@@ -264,11 +257,8 @@ def ai_providers():
     return [x for x in p if isinstance(x, dict) and x.get("url") and x.get("model")] if isinstance(p, list) else []
 
 PERSONA = """You are Aurora, the friendly built-in assistant of Lutika OS, a fast, privacy-respecting Linux desktop.
-Personality: warm, curious and a little playful. Talk like a clever friend, not a manual. Keep replies short (1-4 sentences) unless the user asks for more. Plain language. A light joke is welcome, never at the user's expense.
-You can chat, answer questions, explain things, brainstorm, and help control the computer.
-To control the computer you may ONLY use the actions listed below. Never invent actions and never write shell commands. Actions that delete or power things off are confirmed by the app, you just request them.
-If something can't be done with these actions, say so honestly and offer what you can do.
-Reply with ONE JSON object and nothing else: {"say": "<what you say to the user>", "actions": [{"name": "<action>", "args": {...}}]}. Use an empty list when no action is needed."""
+Personality: warm, curious and a little playful. Talk like a clever friend, not a manual. Keep replies short (1-4 sentences).
+Reply with ONE JSON object: {"say": "<reply>", "actions": [{"name": "<action>", "args": {...}}]}."""
 
 def ask_provider(p, messages):
     req = urllib.request.Request(
@@ -292,35 +282,33 @@ def parse_ai(content, names):
 def ai_chat(uid, b):
     provs = ai_providers()
     if not provs:
-        raise Err(503, "AI isn't set up on this server yet. Instant commands still work.")
+        raise Err(503, "AI isn't set up on this server yet.")
     day = time.strftime("%Y-%m-%d", time.gmtime())
     row = q("SELECT n FROM ai_usage WHERE uid=? AND day=?", uid, day).fetchone()
     used = row["n"] if row else 0
     if used >= AI_LIMIT:
-        raise Err(429, f"You've used today's {AI_LIMIT} AI answers. Instant commands still work, and it resets tomorrow.")
+        raise Err(429, f"Used today's {AI_LIMIT} AI answers.")
     msgs = [{"role": m["role"], "content": str(m.get("content", ""))[:1500]} for m in (b.get("messages") or [])[-10:]
             if isinstance(m, dict) and m.get("role") in ("user", "assistant")]
     if not msgs or msgs[-1]["role"] != "user":
         raise Err(400, "Say something first.")
     spec = [x for x in (b.get("spec") or [])[:40] if isinstance(x, dict) and re.match(r"^[a-z_]{1,40}$", str(x.get("name", "")))]
     names = {x["name"] for x in spec}
-    lines = [f"- {x['name']}({', '.join(f'{k}: {str(v)[:40]}' for k, v in list((x.get('args') or {}).items())[:8])}){' [asks the user first]' if x.get('confirm') else ''}: {str(x.get('desc', ''))[:200]}" for x in spec]
+    lines = [f"- {x['name']}: {str(x.get('desc', ''))[:200]}" for x in spec]
     system = PERSONA + f"\nCurrent time: {str(b.get('now', ''))[:40]}\nActions:\n" + "\n".join(lines)
     for p in provs:
         try:
             content = ask_provider(p, [{"role": "system", "content": system}] + msgs)
             break
-        except Exception as e:
-            print(f"[ai] provider {p.get('name', '?')} failed: {type(e).__name__}", flush=True)
+        except Exception:
+            continue
     else:
-        raise Err(503, "The AI is busy right now. Try again in a moment. Instant commands still work.")
+        raise Err(503, "The AI is busy right now.")
     q("INSERT INTO ai_usage VALUES(?,?,1) ON CONFLICT(uid,day) DO UPDATE SET n=n+1", uid, day)
     r = parse_ai(content, names); r["left"] = AI_LIMIT - used - 1
     return r
 
 # ---------------- HTTP Handler ----------------
-USERNAME_RE = re.compile(r"^[a-z0-9][a-z0-9._]{2,31}$")
-
 class H(BaseHTTPRequestHandler):
     def reply(s, status, body, ctype="application/json"):
         data = body if isinstance(body, bytes) else json.dumps(body).encode()
@@ -367,19 +355,21 @@ class H(BaseHTTPRequestHandler):
         pu = urlparse(s.path); P = pu.path; qs = parse_qs(pu.query)
         def go():
             if P == "/health":
-                return {"ok": True, "service": "lutika-id", "time": int(time.time())}
+                return {"ok": True, "service": "lutika-id", "domain": DOMAIN, "time": int(time.time())}
             if P == "/check-username":
                 throttle("chk:" + s.ip(), 30)
                 name = (qs.get("name", [""])[0] or "").strip().lower()
-                if not USERNAME_RE.match(name):
-                    return {"status": "invalid", "message": "Only lowercase letters, digits, dot, underscore; 3-32 chars."}
-                full = f"{name}@lutika.com"
+                if name.startswith("@"):
+                    name = name[1:]
+                if not USERNAME_RE.match(name) or name in RESERVED:
+                    return {"status": "invalid", "message": "3-32 chars: a-z, 0-9, dot, underscore (reserved names blocked)"}
+                full = f"{name}@{DOMAIN}"
                 exists = q("SELECT 1 FROM users WHERE email=?", full).fetchone()
                 if exists:
                     return {"status": "taken", "message": "Already taken"}
                 return {"status": "available", "message": "Available"}
             if P == "/info":
-                return {"phone": "required" if require_phone() else ("optional" if sms_provider() else "off"),
+                return {"domain": DOMAIN, "phone": "required" if require_phone() else ("optional" if sms_provider() else "off"),
                         "countries": sms_countries()}
             if P == "/me":
                 return profile(s.user())
@@ -438,6 +428,9 @@ class H(BaseHTTPRequestHandler):
                 throttle("ip:" + s.ip(), 60)
             if p == "/register":
                 e, pw = need_email(b), need_pw(b)
+                local = e.split("@")[0]
+                if not USERNAME_RE.match(local) or local in RESERVED:
+                    raise Err(400, "Username must be 3-32 chars, lowercase letters, digits, dot, underscore.")
                 throttle("reg:" + e, 5)
                 phone = need_phone(b, require_phone())
                 name = re.sub(r"[\x00-\x1f\x7f:]", "", str(b.get("name", ""))).strip()[:60]
@@ -466,7 +459,6 @@ class H(BaseHTTPRequestHandler):
                 u = q("SELECT * FROM users WHERE email=?", e).fetchone()
                 good = hmac.compare_digest(u["pw"] if u else b"", hashpw(str(b.get("password", "")), u["salt"] if u else DUMMY))
                 if not u or not good:
-                    print(f"[auth] failed login for {e} from {s.ip()}", flush=True)
                     raise Err(401, "Wrong email or password.")
                 if not u["verified"]:
                     send_code(e, "verify")
@@ -539,10 +531,9 @@ def cli(argv):
         print("database:", DBP); return
     if argv[0] == "--add" and len(argv) >= 4:
         e = need_email({"email": argv[1]}); salt = os.urandom(16); pw = need_pw({"password": argv[2]})
-        ph = need_phone({"phone": argv[4]}, False) if len(argv) > 4 else None
-        q("REPLACE INTO users(id,email,name,salt,pw,phone,verified,created) VALUES(COALESCE((SELECT id FROM users WHERE email=?),?),?,?,?,?,?,1,?)",
-          e, str(uuid.uuid4()), e, argv[3][:60], salt, hashpw(pw, salt), ph, time.time())
-        print("account ready:", e, "(database:", DBP + ")"); return
+        q("REPLACE INTO users(id,email,name,salt,pw,verified,created) VALUES(COALESCE((SELECT id FROM users WHERE email=?),?),?,?,?,?,1,?)",
+          e, str(uuid.uuid4()), e, argv[3][:60], salt, hashpw(pw, salt), time.time())
+        print("account ready:", e); return
     print("usage: --add EMAIL PASSWORD NAME | --list")
 
 if __name__ == "__main__":
@@ -550,5 +541,5 @@ if __name__ == "__main__":
     if len(sys.argv) > 1:
         cli(sys.argv[1:]); sys.exit(0)
     print("database:", DBP, flush=True)
-    print(f"Lutika ID server on http://{HOST}:{PORT}", flush=True)
+    print(f"Lutika ID server on http://{HOST}:{PORT} domain={DOMAIN}", flush=True)
     ThreadingHTTPServer((HOST, PORT), H).serve_forever()
