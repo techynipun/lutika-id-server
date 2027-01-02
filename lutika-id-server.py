@@ -513,7 +513,7 @@ class H(BaseHTTPRequestHandler):
             if p.startswith("/sync/"):
                 ns = p[6:]
                 d = str(b.get("data", ""))
-                if ns not in ("calendar", "clock", "settings", "personal", "aurora"):
+                if ns not in ("calendar", "clock", "settings", "personal", "aurora", "notes"):
                     raise Err(400, "Unknown sync name.")
                 if len(d) > 1_000_000:
                     raise Err(413, "Too large.")
